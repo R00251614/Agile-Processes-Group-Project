@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""
+One-shot report for the Irish National Transport Authority GTFS-Realtime feed.
+
+Self-contained: open this file in your Python app (IDLE, Thonny, etc.) and run it.
+It installs the two libraries it needs if they are missing, fetches the feed once,
+prints an easy-to-read report, saves it to a .txt file next to this script, then exits.
+
+Change the settings in the block below if you want different behaviour.
+"""
+import csv
+import os
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime
+
+# ======================= SETTINGS (edit these) =======================
+API_KEY = "7f5bde8e7e864d008cb4cd7b48828229"
+WINDOW_MINUTES = 300        # minutes either side of now counted as "recent"
+DELAY_THRESHOLD_MIN = 10   # minutes late before a trip is flagged as a standout
+GTFS_DIR = None            # e.g. r"C:\path\to\gtfs_static" to show route names
+OUT_DIR = None             # None = same folder as this script
+PAUSE_AT_END = False       # True keeps the window open if you double-click the file
+# =====================================================================
+
+# Combined feed: trip updates + vehicle positions + alerts in one request
+FEED_URL = "https://api.nationaltransport.ie/gtfsr/v2/TripUpdates"
+
+
+def _ensure(import_name, pip_name):
+    """Install a missing package into the Python that is running this script."""
+    try:
+        __import__(import_name)
+    except ImportError:
+        print(f"Installing {pip_name} (one-time)...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", pip_name])
+
+
+_ensure("requests", "requests")
+_ensure("google.transit", "gtfs-realtime-bindings")
+
+import requests  # noqa: E402
+from google.transit import gtfs_realtime_pb2 as rt  # noqa: E402
+
+
+# ---------------------------------------------------------------- helpers
+def fetch_feed(api_key):
+    r = requests.get(FEED_URL, headers={"x-api-key": api_key}, timeout=30)
+    r.raise_for_status()
+    feed = rt.FeedMessage()
+    feed.ParseFromString(r.content)
+    return feed
+
+
+def load_routes(gtfs_dir):
+    """route_id -> short name, from static GTFS routes.txt (optional)."""
+    routes = {}
+    if not gtfs_dir:
+        return routes
+    path = os.path.join(gtfs_dir, "routes.txt")
+    if not os.path.exists(path):
+        print(f"Note: {path} not found, showing raw route IDs.", file=sys.stderr)
+        return routes
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            routes[row["route_id"]] = row.get("route_short_name") or row["route_id"]
+    return routes
+
+
+def fmt_time(ts):
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "n/a"
+
+
+def translated(ts_msg):
+    """Pick English text from a TranslatedString, else the first one."""
+    best = None
+    for t in ts_msg.translation:
+        if best is None:
+            best = t.text
+        if t.language.lower().startswith("en"):
+            return t.text
+    return best or ""
+
+
+def stop_event(stu):
+    return stu.arrival if stu.HasField("arrival") else stu.departure
+
+
+# --------------------------------------------------------------- analysis
+def analyse(feed, window_s, delay_threshold_min):
+    now = time.time()
+    feed_ts = feed.header.timestamp or now
+    lo, hi = now - window_s, now + window_s
+
+    result = {
+        "now": now,
+        "feed_ts": feed_ts,
+        "feed_age_s": now - feed_ts,
+        "total_entities": len(feed.entity),
+        "trips": [],          # recent trip updates (dicts)
+        "cancelled": [],
+        "added": [],
+        "skipped": [],        # (trip, route, count of skipped stops)
+        "vehicles_recent": 0,
+        "vehicles_old": 0,
+        "vehicle_ts": [],
+        "alerts": [],
+        "trips_outside_window": 0,
+    }
+
+    for e in feed.entity:
+        # ---- trip updates
+        if e.HasField("trip_update"):
+            tu = e.trip_update
+            trip = tu.trip
+            rel = rt.TripDescriptor.ScheduleRelationship.Name(trip.schedule_relationship)
+
+            delays, event_times, skipped = [], [], 0
+            for stu in tu.stop_time_update:
+                if stu.schedule_relationship == rt.TripUpdate.StopTimeUpdate.SKIPPED:
+                    skipped += 1
+                ev = stop_event(stu)
+                if ev.time:
+                    event_times.append(ev.time)
+                if ev.HasField("delay"):
+                    delays.append(ev.delay)
+
+            # "recent" = update stamped in window, or has a stop event in window
+            stamped = tu.timestamp if tu.HasField("timestamp") else 0
+            in_window = (lo <= stamped <= hi) or any(lo <= t <= hi for t in event_times)
+            if not in_window:
+                result["trips_outside_window"] += 1
+                continue
+
+            rec = {
+                "trip": trip.trip_id,
+                "route": trip.route_id,
+                "rel": rel,
+                "delay_min": (delays[0] / 60) if delays else None,   # next known stop
+                "max_delay_min": (max(delays, key=abs) / 60) if delays else None,
+                "skipped": skipped,
+            }
+            result["trips"].append(rec)
+            if rel in ("CANCELED", "DELETED"):
+                result["cancelled"].append(rec)
+            elif rel in ("ADDED", "UNSCHEDULED"):
+                result["added"].append(rec)
+            if skipped:
+                result["skipped"].append(rec)
+
+        # ---- vehicle positions
+        elif e.HasField("vehicle"):
+            vts = e.vehicle.timestamp
+            if vts and vts >= lo:
+                result["vehicles_recent"] += 1
+                result["vehicle_ts"].append(vts)
+            else:
+                result["vehicles_old"] += 1
+
+        # ---- alerts
+        if e.HasField("alert"):
+            a = e.alert
+            result["alerts"].append({
+                "header": translated(a.header_text),
+                "desc": translated(a.description_text),
+                "effect": rt.Alert.Effect.Name(a.effect),
+                "routes": sorted({ie.route_id for ie in a.informed_entity if ie.route_id}),
+            })
+
+    return result
+
+
+# ----------------------------------------------------------------- report
+def build_report(res, routes, window_min, delay_threshold):
+    def rname(rid):
+        return routes.get(rid, rid)
+
+    L = []
+    add = L.append
+    bar = "=" * 64
+
+    add(bar)
+    add("  IRISH GTFS-REALTIME SNAPSHOT REPORT")
+    add(bar)
+    add(f"Generated:      {datetime.fromtimestamp(res['now']):%Y-%m-%d %H:%M:%S}")
+    add(f"Feed timestamp: {fmt_time(res['feed_ts'])} ({res['feed_age_s']:.0f}s old)")
+    add(f"Window used:    +/- {window_min} minutes around now")
+    if res["feed_age_s"] > 300:
+        add("WARNING: feed looks stale (older than 5 minutes).")
+    add("")
+
+    trips = res["trips"]
+    delayed = [t for t in trips if t["delay_min"] is not None]
+    on_time = [t for t in delayed if -1 <= t["delay_min"] <= 5]
+
+    add("OVERVIEW")
+    add("-" * 64)
+    add(f"Entities in feed:             {res['total_entities']}")
+    add(f"Trip updates in window:       {len(trips)} "
+        f"({res['trips_outside_window']} outside window ignored)")
+    add(f"  with delay info:            {len(delayed)}")
+    if delayed:
+        avg = sum(t["delay_min"] for t in delayed) / len(delayed)
+        add(f"  on time (-1 to +5 min):     {len(on_time)} "
+            f"({100 * len(on_time) / len(delayed):.0f}%)")
+        add(f"  average delay:              {avg:+.1f} min")
+    add(f"Cancelled trips:              {len(res['cancelled'])}")
+    add(f"Added / unscheduled trips:    {len(res['added'])}")
+    add(f"Trips with skipped stops:     {len(res['skipped'])}")
+    add(f"Vehicles reporting in window: {res['vehicles_recent']} "
+        f"(+{res['vehicles_old']} older/no timestamp)")
+    add(f"Active alerts:                {len(res['alerts'])}")
+    add("")
+
+    # ---- standouts
+    add("STANDOUT UPDATES")
+    add("-" * 64)
+    standouts = 0
+
+    late = sorted((t for t in delayed if t["delay_min"] >= delay_threshold),
+                  key=lambda t: -t["delay_min"])
+    if late:
+        standouts += 1
+        add(f"Severely delayed (>= {delay_threshold} min), worst 10:")
+        for t in late[:10]:
+            add(f"  Route {rname(t['route']):<8} trip {t['trip']:<22} {t['delay_min']:+.0f} min")
+        add("")
+
+    early = sorted((t for t in delayed if t["delay_min"] <= -3),
+                   key=lambda t: t["delay_min"])
+    if early:
+        standouts += 1
+        add("Running notably early (<= -3 min), 5 earliest:")
+        for t in early[:5]:
+            add(f"  Route {rname(t['route']):<8} trip {t['trip']:<22} {t['delay_min']:+.0f} min")
+        add("")
+
+    if res["cancelled"]:
+        standouts += 1
+        by_route = defaultdict(int)
+        for t in res["cancelled"]:
+            by_route[rname(t["route"])] += 1
+        add("Cancelled trips by route (top 10):")
+        for r, n in sorted(by_route.items(), key=lambda x: -x[1])[:10]:
+            add(f"  Route {r:<8} {n} cancelled")
+        add("")
+
+    if res["skipped"]:
+        standouts += 1
+        add("Trips skipping stops (first 10):")
+        for t in res["skipped"][:10]:
+            add(f"  Route {rname(t['route']):<8} trip {t['trip']:<22} {t['skipped']} stop(s) skipped")
+        add("")
+
+    if res["added"]:
+        standouts += 1
+        add(f"Added/unscheduled trips: {len(res['added'])} (first 5 shown)")
+        for t in res["added"][:5]:
+            add(f"  Route {rname(t['route']):<8} trip {t['trip']}")
+        add("")
+
+    if not standouts:
+        add("Nothing unusual detected in this window.")
+        add("")
+
+    # ---- route table
+    per_route = defaultdict(list)
+    for t in delayed:
+        per_route[rname(t["route"])].append(t["delay_min"])
+    if per_route:
+        add("WORST ROUTES BY AVERAGE DELAY (min 3 trips, top 10)")
+        add("-" * 64)
+        add(f"{'Route':<10}{'Trips':>7}{'Avg delay':>12}{'Worst':>10}")
+        rows = [(r, d) for r, d in per_route.items() if len(d) >= 3]
+        rows.sort(key=lambda x: -(sum(x[1]) / len(x[1])))
+        for r, d in rows[:10]:
+            add(f"{r:<10}{len(d):>7}{sum(d) / len(d):>+11.1f}m{max(d, key=abs):>+9.0f}m")
+        add("")
+
+    # ---- alerts
+    if res["alerts"]:
+        add("SERVICE ALERTS")
+        add("-" * 64)
+        for a in res["alerts"][:15]:
+            routes_txt = ", ".join(rname(r) for r in a["routes"][:8]) or "n/a"
+            add(f"* [{a['effect']}] {a['header'] or '(no title)'}")
+            add(f"  Routes: {routes_txt}")
+            if a["desc"]:
+                add(f"  {a['desc'][:300]}")
+        if len(res["alerts"]) > 15:
+            add(f"... and {len(res['alerts']) - 15} more")
+        add("")
+
+    # ---- caveat
+    add("NOTE")
+    add("-" * 64)
+    add("GTFS-Realtime is a live snapshot, not a history. A wider window only")
+    add("includes more of what the feed currently holds (recent past + upcoming")
+    add("stop events); it cannot recover updates the API has already dropped.")
+    return "\n".join(L)
+
+
+# ------------------------------------------------------------------- main
+def out_folder():
+    if OUT_DIR:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        return OUT_DIR
+    try:
+        return os.path.dirname(os.path.abspath(__file__))
+    except NameError:  # some editors run code without a __file__
+        return os.getcwd()
+
+
+def main():
+    try:
+        feed = fetch_feed(API_KEY)
+    except requests.HTTPError as e:
+        print(f"API error: {e} (check the key, rate limits and endpoint)")
+        return
+    except requests.RequestException as e:
+        print(f"Network problem: {e}")
+        return
+
+    res = analyse(feed, WINDOW_MINUTES * 60, DELAY_THRESHOLD_MIN)
+    report = build_report(res, load_routes(GTFS_DIR), WINDOW_MINUTES, DELAY_THRESHOLD_MIN)
+
+    print(report)
+    out = os.path.join(out_folder(), f"gtfsr_report_{datetime.now():%Y%m%d_%H%M}.txt")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(report + "\n")
+    print(f"\nSaved to {out}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        if PAUSE_AT_END:
+            input("\nPress Enter to close...")
